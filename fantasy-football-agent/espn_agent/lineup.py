@@ -6,6 +6,9 @@ from espn_api.football import League
 
 from . import player_util as pu
 
+# A change must beat standing pat by more than this many points to be suggested.
+STAY_BONUS = 0.5
+
 
 @dataclass
 class SwapRecommendation:
@@ -43,6 +46,34 @@ def _required_starting_slots(boxes) -> Counter:
     return required
 
 
+def _best_assignment(slot_names: list[str], players: list) -> dict[str, str]:
+    """Highest-scoring way to fill the starting slots: {player name: slot}.
+
+    Considers every player for every eligible slot at once, so a starter can
+    move between slots (e.g. a WR into FLEX) when that frees a better player
+    for the slot he leaves. Standing pat in a slot earns STAY_BONUS, which
+    stops near-ties from producing churn.
+    """
+    # best[mask] = (score, ((player_index, slot_index), ...)) for the slots in mask.
+    best = {0: (0.0, ())}
+    for i, p in enumerate(players):
+        eligible = pu.eligible_slots(p)
+        current = None if pu.is_bench(p) else pu.slot(p)
+        updated = dict(best)
+        for mask, (score, picks) in best.items():
+            for j, slot_name in enumerate(slot_names):
+                if mask & (1 << j) or slot_name not in eligible:
+                    continue
+                value = pu.projected_points(p) + (STAY_BONUS if slot_name == current else 0.0)
+                new_mask = mask | (1 << j)
+                if new_mask not in updated or score + value > updated[new_mask][0]:
+                    updated[new_mask] = (score + value, picks + ((i, j),))
+        best = updated
+
+    _, picks = max(best.values(), key=lambda entry: entry[0])
+    return {players[i].name: slot_names[j] for i, j in picks}
+
+
 def recommend_lineup(league: League, team_id: int, week: int) -> list[SwapRecommendation]:
     boxes = league.box_scores(week)
     lineup = _lineup_from_boxes(boxes, team_id)
@@ -50,65 +81,48 @@ def recommend_lineup(league: League, team_id: int, week: int) -> list[SwapRecomm
         return []
 
     starters = [p for p in lineup if not pu.is_bench(p)]
-    # Never recommend starting someone who is out, however they project.
-    bench = [p for p in lineup if pu.is_bench(p) and not pu.is_inactive(p)]
+    current_slot = {p.name: pu.slot(p) for p in starters}
 
-    # Slots nobody is starting in score zero, so they are the biggest leak.
-    filled = Counter(pu.slot(p) for p in starters)
-    empty_slots = []
-    for slot_name, needed in _required_starting_slots(boxes).items():
-        empty_slots += [slot_name] * max(0, needed - filled[slot_name])
+    slot_names = list(_required_starting_slots(boxes).elements())
+    # Never start someone who is out, however they project.
+    available = [p for p in lineup if not pu.is_inactive(p)]
+    assigned = _best_assignment(slot_names, available)
+    by_name = {p.name: p for p in lineup}
 
-    # Build every valid (starter, bench) swap, since a bench player eligible
-    # for multiple slots (e.g. an RB who also qualifies for FLEX) should be
-    # placed wherever they add the most value — not wherever ESPN's lineup
-    # list happens to put the eligible starter first.
-    # Each candidate: (forced, gain, starter_key, starter, bench_player, slot)
-    candidates = []
-    for starter in starters:
-        starter_slot = pu.slot(starter)
-        for b in bench:
-            if starter_slot not in pu.eligible_slots(b):
-                continue
-            gain = pu.projected_points(b) - pu.projected_points(starter)
-            forced = pu.is_inactive(starter)
-            if forced or gain > 0.5:
-                candidates.append((forced, gain, starter.name, starter, b, starter_slot))
-
-    for i, empty_slot in enumerate(empty_slots):
-        for b in bench:
-            if empty_slot not in pu.eligible_slots(b):
-                continue
-            gain = pu.projected_points(b)
-            if gain > 0.5:
-                candidates.append((True, gain, ("empty", empty_slot, i), None, b, empty_slot))
-
-    # Forced (injury / empty-slot) moves always take priority; otherwise
-    # assign the largest point gains first so each bench player lands in its
-    # best slot.
-    candidates.sort(key=lambda c: (not c[0], -c[1]))
-
-    used_starters = set()
-    used_bench = set()
     recommendations: list[SwapRecommendation] = []
-    for forced, gain, starter_key, starter, b, slot_name in candidates:
-        if starter_key in used_starters or b.name in used_bench:
-            continue
-        if starter is None:
-            reason = f"an empty slot scores 0; projected {pu.projected_points(b):.1f} pts"
-        elif forced:
-            reason = f"{starter.name} is {pu.injury_status(starter)}"
-        else:
-            reason = f"projected {pu.projected_points(b):.1f} vs {pu.projected_points(starter):.1f} pts"
-        recommendations.append(SwapRecommendation(
-            bench_player=b.name,
-            starter_player=starter.name if starter is not None else None,
-            slot=slot_name,
-            reason=reason,
-            projected_gain=gain,
-        ))
-        used_starters.add(starter_key)
-        used_bench.add(b.name)
+    for slot_name in set(slot_names):
+        entering = [
+            by_name[name] for name, slot in assigned.items()
+            if slot == slot_name and current_slot.get(name) != slot_name
+        ]
+        leaving = [
+            p for p in starters
+            if pu.slot(p) == slot_name and assigned.get(p.name) != slot_name
+        ]
+        entering.sort(key=pu.projected_points, reverse=True)
+        leaving.sort(key=pu.projected_points)
+
+        for k, player in enumerate(entering):
+            replaced = leaving[k] if k < len(leaving) else None
+            gain = pu.projected_points(player) - (pu.projected_points(replaced) if replaced else 0.0)
+            if replaced is None:
+                reason = f"an empty slot scores 0; projected {pu.projected_points(player):.1f} pts"
+            elif pu.is_inactive(replaced):
+                reason = f"{replaced.name} is {pu.injury_status(replaced)}"
+            else:
+                reason = (
+                    f"projected {pu.projected_points(player):.1f} "
+                    f"vs {pu.projected_points(replaced):.1f} pts"
+                )
+            if player.name in current_slot:
+                reason += f" (moves from {current_slot[player.name]})"
+            recommendations.append(SwapRecommendation(
+                bench_player=player.name,
+                starter_player=replaced.name if replaced else None,
+                slot=slot_name,
+                reason=reason,
+                projected_gain=gain,
+            ))
 
     recommendations.sort(key=lambda r: r.projected_gain, reverse=True)
     return recommendations
